@@ -1629,7 +1629,7 @@ dependencies = [
 
 [[package]]
 name = "ffrm"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "gpui",
  "raw-window-handle",
