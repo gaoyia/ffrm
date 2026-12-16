@@ -1,5 +1,5 @@
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
 
 use super::{critical_block, Inspection, Locker};
@@ -32,7 +32,46 @@ use windows_sys::Win32::System::Threading::{
 const DELETE_ACCESS: u32 = 0x0001_0000;
 const RM_CRITICAL: u32 = 1000;
 
+#[derive(Debug)]
+pub struct WindowsOperationError {
+    pub reason: String,
+    pub access_denied: bool,
+    not_found: bool,
+}
+
+impl From<String> for WindowsOperationError {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            access_denied: false,
+            not_found: false,
+        }
+    }
+}
+
+impl WindowsOperationError {
+    fn io(context: String, error: std::io::Error) -> Self {
+        Self {
+            access_denied: error.kind() == std::io::ErrorKind::PermissionDenied,
+            not_found: error.kind() == std::io::ErrorKind::NotFound,
+            reason: format!("{context}: {error}"),
+        }
+    }
+
+    fn win(context: String, code: u32) -> Self {
+        Self {
+            access_denied: code == ERROR_ACCESS_DENIED,
+            reason: format!("{context}: {}", win_message(code)),
+            not_found: false,
+        }
+    }
+}
+
 pub fn inspect(path: &Path) -> Result<Inspection, String> {
+    inspect_checked(path).map_err(|error| error.reason)
+}
+
+fn inspect_checked(path: &Path) -> Result<Inspection, WindowsOperationError> {
     let path = normalize_existing(path)?;
     let (mut lockers, list_denied) = query_lockers(&path)?;
     let sharing_violation = is_sharing_violation(&path);
@@ -49,12 +88,16 @@ pub fn inspect(path: &Path) -> Result<Inspection, String> {
 }
 
 pub fn release(path: &Path, force: bool) -> Result<Vec<Locker>, String> {
-    let inspection = inspect(path)?;
+    release_checked(path, force).map_err(|error| error.reason)
+}
+
+pub fn release_checked(path: &Path, force: bool) -> Result<Vec<Locker>, WindowsOperationError> {
+    let inspection = inspect_checked(path)?;
     if inspection.lockers.is_empty() {
         return Ok(Vec::new());
     }
     if let Some(reason) = critical_block(&inspection.lockers) {
-        return Err(reason);
+        return Err(reason.into());
     }
     let mut shutdown_error = match shutdown(&inspection.path, force) {
         Ok(()) => None,
@@ -70,14 +113,14 @@ pub fn release(path: &Path, force: bool) -> Result<Vec<Locker>, String> {
         if !still_locked(path)? {
             return Ok(inspection.lockers);
         }
-        let current = inspect(path)?;
+        let current = inspect_checked(path)?;
         let targets = if current.lockers.is_empty() {
             inspection.lockers.clone()
         } else {
             current.lockers
         };
         if let Some(reason) = critical_block(&targets) {
-            return Err(reason);
+            return Err(reason.into());
         }
         for locker in &targets {
             end_process(locker.pid)?;
@@ -87,22 +130,26 @@ pub fn release(path: &Path, force: bool) -> Result<Vec<Locker>, String> {
         if let Some(error) = shutdown_error {
             return Err(error);
         }
-        return Err(format!("{} 仍被占用", path.display()));
+        return Err(format!("{} 仍被占用", path.display()).into());
     }
     Ok(inspection.lockers)
 }
 
 pub fn delete_path(path: &Path, recursive: bool) -> Result<PathBuf, String> {
+    delete_checked(path, recursive).map_err(|error| error.reason)
+}
+
+pub fn delete_checked(path: &Path, recursive: bool) -> Result<PathBuf, WindowsOperationError> {
     if let Some(reason) = block_reason(path) {
-        return Err(reason.to_string());
+        return Err(reason.to_string().into());
     }
     let path = normalize_existing(path)?;
     if let Some(reason) = block_reason(&path) {
-        return Err(reason.to_string());
+        return Err(reason.to_string().into());
     }
 
     let metadata = std::fs::symlink_metadata(&path)
-        .map_err(|err| format!("无法读取 {}: {err}", path.display()))?;
+        .map_err(|err| WindowsOperationError::io(format!("无法读取 {}", path.display()), err))?;
     if metadata.file_type().is_symlink() || is_reparse_point(&path) {
         remove_link(&path)?;
         return Ok(path);
@@ -112,7 +159,8 @@ pub fn delete_path(path: &Path, recursive: bool) -> Result<PathBuf, String> {
         return Ok(path);
     }
     clear_readonly(&path)?;
-    std::fs::remove_file(&path).map_err(|err| format!("删除 {} 失败: {err}", path.display()))?;
+    std::fs::remove_file(&path)
+        .map_err(|err| WindowsOperationError::io(format!("删除 {} 失败", path.display()), err))?;
     Ok(path)
 }
 
@@ -158,43 +206,49 @@ pub fn is_critical(locker: &Locker) -> bool {
     names.iter().any(|name| NAMES.contains(&name.as_str()))
 }
 
-fn normalize_existing(path: &Path) -> Result<PathBuf, String> {
+fn normalize_existing(path: &Path) -> Result<PathBuf, WindowsOperationError> {
     if path.as_os_str().is_empty() {
-        return Err("路径是空的".to_string());
+        return Err("路径是空的".to_string().into());
     }
-    let absolute = std::path::absolute(path)
-        .map_err(|err| format!("无法解析路径 {}: {err}", path.display()))?;
-    if !absolute.exists() {
-        return Err(format!("路径不存在: {}", absolute.display()));
-    }
+    let absolute = std::path::absolute(path).map_err(|err| {
+        WindowsOperationError::io(format!("无法解析路径 {}", path.display()), err)
+    })?;
+    std::fs::symlink_metadata(&absolute).map_err(|error| {
+        let mut failure =
+            WindowsOperationError::io(format!("无法访问 {}", absolute.display()), error);
+        if failure.not_found {
+            failure.reason = format!("路径不存在: {}", absolute.display());
+        }
+        failure
+    })?;
     Ok(long_path(&absolute))
 }
 
-fn query_lockers(path: &Path) -> Result<(Vec<Locker>, bool), String> {
+fn query_lockers(path: &Path) -> Result<(Vec<Locker>, bool), WindowsOperationError> {
     let session = RestartSession::start()?;
     match session.register(path) {
         Ok(()) => {}
         Err(ListError::Denied) => return Ok((Vec::new(), true)),
-        Err(ListError::Other(message)) => return Err(message),
+        Err(ListError::Other(message)) => return Err(message.into()),
     }
     match session.list() {
         Ok(lockers) => Ok((lockers, false)),
         Err(ListError::Denied) => Ok((Vec::new(), true)),
-        Err(ListError::Other(message)) => Err(message),
+        Err(ListError::Other(message)) => Err(message.into()),
     }
 }
 
-fn still_locked(path: &Path) -> Result<bool, String> {
-    match inspect(path) {
+fn still_locked(path: &Path) -> Result<bool, WindowsOperationError> {
+    match inspect_checked(path) {
         Ok(inspection) => Ok(inspection.sharing_violation || !inspection.lockers.is_empty()),
-        Err(error) if error.contains("路径不存在") => Ok(false),
+        Err(error) if error.not_found => Ok(false),
         Err(error) => Err(error),
     }
 }
 
-fn end_process(pid: u32) -> Result<(), String> {
+fn end_process(pid: u32) -> Result<(), WindowsOperationError> {
     if pid <= 4 || pid == unsafe { GetCurrentProcessId() } {
-        return Err(format!("拒绝结束 pid {pid}"));
+        return Err(format!("拒绝结束 pid {pid}").into());
     }
     let access = PROCESS_TERMINATE | 0x0010_0000;
     let handle = unsafe { OpenProcess(access, 0, pid) };
@@ -203,7 +257,10 @@ fn end_process(pid: u32) -> Result<(), String> {
         if code == 87 {
             return Ok(());
         }
-        return Err(format!("无法结束 pid {pid}: {}", win_message(code)));
+        return Err(WindowsOperationError::win(
+            format!("无法结束 pid {pid}"),
+            code,
+        ));
     }
     let ended = unsafe { TerminateProcess(handle, 1) };
     if ended == 0 {
@@ -212,7 +269,10 @@ fn end_process(pid: u32) -> Result<(), String> {
         if code == 87 {
             return Ok(());
         }
-        return Err(format!("无法结束 pid {pid}: {}", win_message(code)));
+        return Err(WindowsOperationError::win(
+            format!("无法结束 pid {pid}"),
+            code,
+        ));
     }
     unsafe {
         WaitForSingleObject(handle, 3000);
@@ -221,16 +281,18 @@ fn end_process(pid: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn shutdown(path: &Path, force: bool) -> Result<(), String> {
+fn shutdown(path: &Path, force: bool) -> Result<(), WindowsOperationError> {
     let session = RestartSession::start()?;
     session.register(path).map_err(|error| match error {
-        ListError::Denied => "没有权限解除占用".to_string(),
-        ListError::Other(message) => message,
+        ListError::Denied => {
+            WindowsOperationError::win("没有权限解除占用".into(), ERROR_ACCESS_DENIED)
+        }
+        ListError::Other(message) => message.into(),
     })?;
     let flags = if force { RmForceShutdown as u32 } else { 0 };
     let code = unsafe { RmShutdown(session.0, flags, None) };
     if code != ERROR_SUCCESS {
-        return Err(format!("解除占用失败: {}", win_message(code)));
+        return Err(WindowsOperationError::win("解除占用失败".into(), code));
     }
     Ok(())
 }
@@ -243,12 +305,15 @@ enum ListError {
 struct RestartSession(u32);
 
 impl RestartSession {
-    fn start() -> Result<Self, String> {
+    fn start() -> Result<Self, WindowsOperationError> {
         let mut handle = 0u32;
         let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
         let code = unsafe { RmStartSession(&mut handle, 0, key.as_mut_ptr()) };
         if code != ERROR_SUCCESS {
-            return Err(format!("无法开始检查文件占用: {}", win_message(code)));
+            return Err(WindowsOperationError::win(
+                "无法开始检查文件占用".into(),
+                code,
+            ));
         }
         Ok(Self(handle))
     }
@@ -565,33 +630,28 @@ fn is_sharing_violation(path: &Path) -> bool {
     false
 }
 
-fn remove_directory(path: &Path, recursive: bool) -> Result<(), String> {
+fn remove_directory(path: &Path, recursive: bool) -> Result<(), WindowsOperationError> {
     if !recursive {
-        let mut entries = std::fs::read_dir(path)
-            .map_err(|err| format!("无法读取目录 {}: {err}", path.display()))?;
+        let mut entries = std::fs::read_dir(path).map_err(|err| {
+            WindowsOperationError::io(format!("无法读取目录 {}", path.display()), err)
+        })?;
         if entries.next().is_some() {
-            return Err(format!(
-                "{} 是非空目录，删除请加 --recursive",
-                path.display()
-            ));
+            return Err(format!("{} 是非空目录，删除请加 --recursive", path.display()).into());
         }
         std::fs::remove_dir(path)
-            .map_err(|err| format!("删除目录 {} 失败: {err}", path.display()))?;
-        return Ok(());
+    } else {
+        std::fs::remove_dir_all(path)
     }
-    std::fs::remove_dir_all(path)
-        .map_err(|err| format!("删除目录 {} 失败: {err}", path.display()))?;
-    Ok(())
+    .map_err(|err| WindowsOperationError::io(format!("删除目录 {} 失败", path.display()), err))
 }
 
-fn remove_link(path: &Path) -> Result<(), String> {
+fn remove_link(path: &Path) -> Result<(), WindowsOperationError> {
     let wide = wide_path(path);
     let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
     if attributes == INVALID_FILE_ATTRIBUTES {
-        return Err(format!(
-            "无法读取 {}: {}",
-            path.display(),
-            win_message(unsafe { GetLastError() })
+        return Err(WindowsOperationError::win(
+            format!("无法读取 {}", path.display()),
+            unsafe { GetLastError() },
         ));
     }
     // 当前 Rust 把目录联接报成符号链接，而且 is_dir() 为 false。
@@ -599,15 +659,16 @@ fn remove_link(path: &Path) -> Result<(), String> {
     if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
         let ok = unsafe { RemoveDirectoryW(wide.as_ptr()) };
         if ok == 0 {
-            return Err(format!(
-                "删除链接 {} 失败: {}",
-                path.display(),
-                win_message(unsafe { GetLastError() })
+            return Err(WindowsOperationError::win(
+                format!("删除链接 {} 失败", path.display()),
+                unsafe { GetLastError() },
             ));
         }
         return Ok(());
     }
-    std::fs::remove_file(path).map_err(|err| format!("删除 {} 失败: {err}", path.display()))?;
+    std::fs::remove_file(path).map_err(|err| {
+        WindowsOperationError::io(format!("删除链接 {} 失败", path.display()), err)
+    })?;
     Ok(())
 }
 
@@ -617,7 +678,7 @@ fn is_reparse_point(path: &Path) -> bool {
     attributes != INVALID_FILE_ATTRIBUTES && attributes & 0x400 != 0
 }
 
-fn clear_readonly(path: &Path) -> Result<(), String> {
+fn clear_readonly(path: &Path) -> Result<(), WindowsOperationError> {
     let wide = wide_path(path);
     let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
     if attributes == INVALID_FILE_ATTRIBUTES || attributes & FILE_ATTRIBUTE_READONLY == 0 {
@@ -625,10 +686,9 @@ fn clear_readonly(path: &Path) -> Result<(), String> {
     }
     let ok = unsafe { SetFileAttributesW(wide.as_ptr(), attributes & !FILE_ATTRIBUTE_READONLY) };
     if ok == 0 {
-        return Err(format!(
-            "无法去掉 {} 的只读属性: {}",
-            path.display(),
-            win_message(unsafe { GetLastError() })
+        return Err(WindowsOperationError::win(
+            format!("无法去掉 {} 的只读属性", path.display()),
+            unsafe { GetLastError() },
         ));
     }
     Ok(())
@@ -700,7 +760,7 @@ fn long_path(path: &Path) -> PathBuf {
     if length == 0 || length as usize >= buffer.len() {
         return path.to_path_buf();
     }
-    PathBuf::from(String::from_utf16_lossy(&buffer[..length as usize]))
+    PathBuf::from(OsString::from_wide(&buffer[..length as usize]))
 }
 
 fn wide_path(path: &Path) -> Vec<u16> {
@@ -747,6 +807,21 @@ fn win_message(code: u32) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn preserves_access_denied_without_treating_sharing_as_permissions() {
+        let context = "删除样本失败".to_owned();
+        let denied = WindowsOperationError::io(
+            context.clone(),
+            std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32),
+        );
+        let sharing = WindowsOperationError::io(
+            context,
+            std::io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32),
+        );
+        assert!(denied.access_denied && !denied.not_found);
+        assert!(!sharing.access_denied && !sharing.not_found);
+    }
 
     #[test]
     fn blocks_drive_root_and_windows_dir() {

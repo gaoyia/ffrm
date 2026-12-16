@@ -14,6 +14,7 @@ use gpui::{
 use ffrm::Inspection;
 
 use crate::config::{self, Config, Lang};
+use crate::desktop_delete::{delete_one, DeleteFailure};
 use crate::menu::{self, MenuState};
 use crate::platform;
 use crate::update::{self, InstallStep, Status};
@@ -97,9 +98,12 @@ enum Mark {
 
 #[derive(Clone)]
 struct Failure {
-    name: String,
+    path: PathBuf,
     reason: String,
     unlock: bool,
+    access_denied: bool,
+    retry_admin: bool,
+    suggest_unlock: bool,
 }
 
 struct Item {
@@ -114,6 +118,9 @@ pub struct Desktop {
     pending_refresh: bool,
     unlock: bool,
     force: bool,
+    admin_delete: bool,
+    admin_running: bool,
+    admin_cancelled: bool,
     pinned: bool,
     lang: Lang,
     lang_anim: usize,
@@ -146,6 +153,9 @@ impl Desktop {
             pending_refresh: false,
             unlock: config.unlock,
             force: config.force,
+            admin_delete: config.admin_delete,
+            admin_running: false,
+            admin_cancelled: false,
             pinned: config.pinned,
             lang: config.lang,
             lang_anim: 0,
@@ -216,7 +226,7 @@ impl Desktop {
     fn waiting_for_unlock(&self) -> bool {
         match self.job {
             Some(Job::Unlock) => true,
-            Some(Job::Delete) => self.unlock,
+            Some(Job::Delete) => self.unlock && !self.admin_running,
             _ => false,
         }
     }
@@ -242,6 +252,16 @@ impl Desktop {
             return;
         }
         self.force = !self.force;
+        self.persist();
+        cx.notify();
+    }
+
+    #[cfg(windows)]
+    fn toggle_admin_delete(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.admin_delete = !self.admin_delete;
         self.persist();
         cx.notify();
     }
@@ -384,6 +404,7 @@ impl Desktop {
             lang: self.lang,
             unlock: self.unlock,
             force: self.force,
+            admin_delete: self.admin_delete,
             pinned: self.pinned,
         };
         self.config_error = config.save().err();
@@ -413,13 +434,50 @@ impl Desktop {
     }
 
     fn run_job(&mut self, cx: &mut Context<Self>, job: Job) {
-        if self.busy || (self.items.is_empty() && !matches!(job, Job::Refresh)) {
+        let paths = self.items.iter().map(|item| item.path.clone()).collect();
+        self.run_paths(
+            cx,
+            job,
+            paths,
+            job == Job::Delete && self.admin_delete_enabled(),
+            false,
+        );
+    }
+
+    fn admin_delete_enabled(&self) -> bool {
+        cfg!(windows) && self.admin_delete
+    }
+
+    fn retry_admin(&mut self, cx: &mut Context<Self>) {
+        let paths = self
+            .failures
+            .iter()
+            .filter(|failure| {
+                failure.retry_admin && self.items.iter().any(|item| item.path == failure.path)
+            })
+            .map(|failure| failure.path.clone())
+            .collect();
+        self.run_paths(cx, Job::Delete, paths, true, true);
+    }
+
+    fn run_paths(
+        &mut self,
+        cx: &mut Context<Self>,
+        job: Job,
+        paths: Vec<PathBuf>,
+        admin: bool,
+        retry: bool,
+    ) {
+        if self.busy || (paths.is_empty() && job != Job::Refresh) {
             return;
         }
         self.busy = true;
         self.job = Some(job);
-        self.failures.clear();
-        let paths: Vec<PathBuf> = self.items.iter().map(|item| item.path.clone()).collect();
+        self.admin_running = admin;
+        if job != Job::Refresh {
+            self.admin_cancelled = false;
+        }
+        let retry_paths = retry.then(|| paths.clone());
         let force = self.force;
         let unlock = self.unlock;
         let hold_mask = self.waiting_for_unlock();
@@ -427,7 +485,7 @@ impl Desktop {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let outcome = cx
-                .background_spawn(async move { perform(job, paths, unlock, force) })
+                .background_spawn(async move { perform(job, paths, unlock, force, admin) })
                 .await;
             if hold_mask {
                 let remain = Duration::from_millis(600).saturating_sub(started.elapsed());
@@ -436,9 +494,10 @@ impl Desktop {
                 }
             }
             this.update(cx, |this, cx| {
-                this.apply(outcome);
+                this.apply(outcome, retry_paths.as_deref());
                 this.busy = false;
                 this.job = None;
+                this.admin_running = false;
                 let refresh = this.pending_refresh;
                 this.pending_refresh = false;
                 if refresh && !this.items.is_empty() {
@@ -452,8 +511,10 @@ impl Desktop {
         .detach();
     }
 
-    fn apply(&mut self, outcome: Outcome) {
+    fn apply(&mut self, outcome: Outcome, retry_paths: Option<&[PathBuf]>) {
         match outcome {
+            #[cfg(windows)]
+            Outcome::AdminCancelled => self.admin_cancelled = true,
             Outcome::Refreshed(details) => {
                 for (path, mark) in details {
                     if let Some(item) = self.items.iter_mut().find(|item| item.path == path) {
@@ -473,7 +534,13 @@ impl Desktop {
                         item.mark = mark;
                     }
                 }
-                self.failures = failures;
+                if let Some(paths) = retry_paths {
+                    self.failures
+                        .retain(|failure| !paths.contains(&failure.path));
+                    self.failures.extend(failures);
+                } else {
+                    self.failures = failures;
+                }
             }
         }
     }
@@ -481,6 +548,8 @@ impl Desktop {
 
 enum Outcome {
     Refreshed(Vec<(PathBuf, Mark)>),
+    #[cfg(windows)]
+    AdminCancelled,
     Done {
         failures: Vec<Failure>,
         removed: Vec<PathBuf>,
@@ -488,7 +557,7 @@ enum Outcome {
     },
 }
 
-fn perform(job: Job, paths: Vec<PathBuf>, unlock: bool, force: bool) -> Outcome {
+fn perform(job: Job, paths: Vec<PathBuf>, unlock: bool, force: bool, admin: bool) -> Outcome {
     match job {
         Job::Refresh => {
             let details = paths
@@ -504,7 +573,16 @@ fn perform(job: Job, paths: Vec<PathBuf>, unlock: bool, force: bool) -> Outcome 
             let mut failures = Vec::new();
             for path in &paths {
                 if let Err(error) = ffrm::release(path, force) {
-                    failures.push(failure(path, error, true));
+                    failures.push(failure(
+                        path,
+                        DeleteFailure {
+                            reason: error,
+                            during_unlock: true,
+                            access_denied: false,
+                        },
+                        false,
+                        false,
+                    ));
                 }
             }
             let details = paths
@@ -518,31 +596,106 @@ fn perform(job: Job, paths: Vec<PathBuf>, unlock: bool, force: bool) -> Outcome 
             }
         }
         Job::Delete => {
-            let mut failures = Vec::new();
-            let mut removed = Vec::new();
-            for path in &paths {
-                if unlock {
-                    if let Err(error) = ffrm::release(path, force) {
-                        failures.push(failure(path, error, true));
-                        continue;
-                    }
+            #[cfg(windows)]
+            {
+                let already_admin = crate::elevation::is_admin();
+                if admin && !already_admin {
+                    return perform_as_admin(paths, unlock, force);
                 }
-                match ffrm::delete_path(path, true) {
-                    Ok(_) => removed.push(path.clone()),
-                    Err(error) => failures.push(failure(path, error, false)),
-                }
+                perform_delete(paths, unlock, force, !already_admin)
             }
-            let details = paths
-                .iter()
-                .filter(|path| !removed.iter().any(|deleted| deleted == *path))
-                .map(|path| (path.clone(), classify_path(path)))
-                .collect();
-            Outcome::Done {
-                failures,
-                removed,
-                details,
+            #[cfg(not(windows))]
+            {
+                let _ = admin;
+                perform_delete(paths, unlock, force, false)
             }
         }
+    }
+}
+
+fn perform_delete(paths: Vec<PathBuf>, unlock: bool, force: bool, can_elevate: bool) -> Outcome {
+    let results = paths.into_iter().map(|path| {
+        let result = delete_one(&path, unlock, force);
+        (path, result)
+    });
+    finish_delete(results, can_elevate, unlock)
+}
+
+#[cfg(windows)]
+fn perform_as_admin(paths: Vec<PathBuf>, unlock: bool, force: bool) -> Outcome {
+    use crate::elevation::{AdminBatch, AdminError};
+
+    let prepared = paths
+        .into_iter()
+        .map(|path| {
+            let resolved = match ffrm::block_reason(&path) {
+                Some(reason) => Err(admin_failure(reason)),
+                None => std::path::absolute(&path)
+                    .map_err(|error| admin_failure(format!("无法确定完整路径：{error}"))),
+            };
+            (path, resolved)
+        })
+        .collect::<Vec<_>>();
+    // 批次里没有可尝试的路径时，不请求 UAC 授权。
+    let mut batch = if prepared.iter().any(|(_, resolved)| resolved.is_ok()) {
+        match AdminBatch::start() {
+            Ok(batch) => Ok(batch),
+            Err(AdminError::Cancelled) => return Outcome::AdminCancelled,
+            Err(AdminError::Failed(error)) => Err(format!("无法启动管理员删除：{error}")),
+        }
+    } else {
+        Err(String::new())
+    };
+    let results = prepared.into_iter().map(|(path, resolved)| {
+        let result = resolved.and_then(|absolute| match &mut batch {
+            Ok(connection) => match connection.delete(&absolute, unlock, force) {
+                Ok(result) => result,
+                Err(error) => {
+                    let reason = format!("管理员删除未返回结果，请检查路径后再重试：{error}");
+                    batch = Err(reason.clone());
+                    Err(admin_failure(reason))
+                }
+            },
+            Err(reason) => Err(admin_failure(reason.clone())),
+        });
+        (path, result)
+    });
+    finish_delete(results, false, unlock)
+}
+
+#[cfg(windows)]
+fn admin_failure(reason: impl Into<String>) -> DeleteFailure {
+    DeleteFailure {
+        reason: reason.into(),
+        during_unlock: false,
+        access_denied: false,
+    }
+}
+
+fn finish_delete(
+    results: impl IntoIterator<Item = (PathBuf, Result<(), DeleteFailure>)>,
+    can_elevate: bool,
+    unlock: bool,
+) -> Outcome {
+    let mut failures = Vec::new();
+    let mut removed = Vec::new();
+    let mut details = Vec::new();
+    for (path, result) in results {
+        match result {
+            Ok(()) => removed.push(path),
+            Err(error) => {
+                let mark = classify_path(&path);
+                let suggest_unlock = !unlock && mark == Mark::Locked;
+                let can_retry = can_elevate && !suggest_unlock && mark != Mark::Critical;
+                failures.push(failure(&path, error, can_retry, suggest_unlock));
+                details.push((path, mark));
+            }
+        }
+    }
+    Outcome::Done {
+        failures,
+        removed,
+        details,
     }
 }
 
@@ -566,15 +719,14 @@ fn classify(inspection: &Inspection) -> Mark {
     Mark::Locked
 }
 
-fn failure(path: &Path, reason: String, unlock: bool) -> Failure {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string());
+fn failure(path: &Path, error: DeleteFailure, can_elevate: bool, suggest_unlock: bool) -> Failure {
     Failure {
-        name,
-        reason,
-        unlock,
+        path: path.to_path_buf(),
+        reason: error.reason,
+        unlock: error.during_unlock,
+        access_denied: error.access_denied,
+        retry_admin: can_elevate && error.access_denied,
+        suggest_unlock,
     }
 }
 
@@ -607,7 +759,7 @@ impl Render for Desktop {
                     .when(self.page == Page::Queue, |layer| {
                         layer
                             .child(queue(self, busy, has_items, count, cx))
-                            .when(!self.failures.is_empty(), |layer| {
+                            .when(!busy && !self.failures.is_empty(), |layer| {
                                 layer.child(failure_dialog(self, cx))
                             })
                     })
@@ -992,16 +1144,35 @@ fn queue(
                 )))
                 .child(queue_count(count))
                 .when(busy, |row| {
-                    row.child(div().text_xs().text_color(rgb(BRASS)).child(text(
-                        desktop.lang,
-                        "正在处理",
-                        "Working",
-                    )))
+                    let label = if desktop.admin_running {
+                        text(
+                            desktop.lang,
+                            "正在处理管理员删除",
+                            "Processing administrator deletion",
+                        )
+                    } else {
+                        text(desktop.lang, "正在处理", "Working")
+                    };
+                    row.child(div().text_xs().text_color(rgb(BRASS)).child(label))
+                })
+                .when(desktop.admin_cancelled && !busy, |row| {
+                    row.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(BRASS))
+                            .child(admin_cancelled(desktop.lang)),
+                    )
                 }),
         )
         .child(file_list(desktop, cx))
         .child(toggles(desktop, cx))
-        .child(actions(desktop.lang, busy, has_items, cx))
+        .child(actions(
+            desktop.lang,
+            busy,
+            has_items,
+            desktop.admin_delete_enabled(),
+            cx,
+        ))
 }
 
 fn file_list(desktop: &Desktop, cx: &mut Context<Desktop>) -> impl IntoElement {
@@ -1169,6 +1340,9 @@ fn failure_dialog(desktop: &Desktop, cx: &mut Context<Desktop>) -> impl IntoElem
                 .flex_col()
                 .gap_3()
                 .child(div().text_sm().child(title))
+                .when(desktop.admin_cancelled, |panel| {
+                    panel.child(div().text_xs().text_color(rgb(BRASS)).child(admin_cancelled(lang)))
+                })
                 .child(
                     div()
                         .id("failure-list")
@@ -1183,26 +1357,63 @@ fn failure_dialog(desktop: &Desktop, cx: &mut Context<Desktop>) -> impl IntoElem
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(div().text_sm().truncate().child(failure.name.clone()))
+                                .child(div().text_sm().child(failure.path.display().to_string()))
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(rgb(STONE))
                                         .child(failure.reason.clone()),
                                 )
+                                .when(failure.suggest_unlock, |row| {
+                                    row.child(div().text_xs().text_color(rgb(STONE)).child(text(
+                                        lang,
+                                        "该项目仍被占用，请勾选「先解除占用」后重试。",
+                                        "This item is in use. Enable Unlock first and try again.",
+                                    )))
+                                })
+                                .when(failure.access_denied && !failure.retry_admin && !failure.suggest_unlock, |row| {
+                                    row.child(div().text_xs().text_color(rgb(STONE)).child(text(
+                                        lang,
+                                        "请检查文件、父目录或占用进程的权限。",
+                                        "Check permissions on the file, its parent folder, or the locking process.",
+                                    )))
+                                })
                         })),
                 )
-                .child(div().flex().justify_end().child(action_button(
-                    "failure-close",
-                    text(lang, "知道了", "OK"),
-                    false,
-                    true,
-                    cx.listener(|this, _event, _window, cx| {
-                        this.failures.clear();
-                        cx.notify();
-                    }),
-                ))),
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .when(desktop.failures.iter().any(|item| item.retry_admin), |row| {
+                            row.child(action_button(
+                                "retry-admin",
+                                text(lang, "以管理员身份重试", "Retry as administrator"),
+                                true,
+                                true,
+                                cx.listener(|this, _event, _window, cx| this.retry_admin(cx)),
+                            ))
+                        })
+                        .child(action_button(
+                            "failure-close",
+                            text(lang, "知道了", "OK"),
+                            false,
+                            true,
+                            cx.listener(|this, _event, _window, cx| {
+                                this.failures.clear();
+                                cx.notify();
+                            }),
+                        )),
+                ),
         )
+}
+
+fn admin_cancelled(lang: Lang) -> &'static str {
+    text(
+        lang,
+        "已取消管理员授权，文件仍在队列中。",
+        "Authorization canceled. Items remain in the queue.",
+    )
 }
 
 fn scroll_thumb(
@@ -1303,7 +1514,7 @@ fn queue_scrollbar(handle: ScrollHandle, cx: &mut Context<Desktop>) -> impl Into
 }
 
 fn toggles(desktop: &Desktop, cx: &mut Context<Desktop>) -> impl IntoElement {
-    div()
+    let row = div()
         .flex()
         .gap_3()
         .child(toggle(
@@ -1317,7 +1528,15 @@ fn toggles(desktop: &Desktop, cx: &mut Context<Desktop>) -> impl IntoElement {
             text(desktop.lang, "强制结束", "Force quit"),
             desktop.force,
             cx.listener(|this, _event, _window, cx| this.toggle_force(cx)),
-        ))
+        ));
+    #[cfg(windows)]
+    let row = row.child(toggle(
+        "admin-delete",
+        text(desktop.lang, "管理员权限删除", "Administrator deletion"),
+        desktop.admin_delete,
+        cx.listener(|this, _event, _window, cx| this.toggle_admin_delete(cx)),
+    ));
+    row
 }
 
 fn toggle(
@@ -1329,6 +1548,7 @@ fn toggle(
     div()
         .id(id)
         .flex_1()
+        .min_w_0()
         .h(px(48.))
         .px_4()
         .rounded_2xl()
@@ -1341,7 +1561,7 @@ fn toggle(
         .hover(|style| style.bg(rgb(0x242019)))
         .active(|style| style.bg(rgb(0x2a261f)))
         .on_click(click)
-        .child(div().text_sm().child(title))
+        .child(div().min_w_0().text_sm().truncate().child(title))
         .child(switch(on))
 }
 
@@ -1367,7 +1587,13 @@ fn switch(on: bool) -> impl IntoElement {
     )
 }
 
-fn actions(lang: Lang, busy: bool, has_items: bool, cx: &mut Context<Desktop>) -> impl IntoElement {
+fn actions(
+    lang: Lang,
+    busy: bool,
+    has_items: bool,
+    admin: bool,
+    cx: &mut Context<Desktop>,
+) -> impl IntoElement {
     let enabled = has_items && !busy;
     div()
         .flex()
@@ -1389,7 +1615,11 @@ fn actions(lang: Lang, busy: bool, has_items: bool, cx: &mut Context<Desktop>) -
         ))
         .child(action_button(
             "delete-btn",
-            text(lang, "删除", "Delete"),
+            if admin {
+                text(lang, "以管理员身份删除", "Delete as administrator")
+            } else {
+                text(lang, "删除", "Delete")
+            },
             true,
             enabled,
             cx.listener(|this, _event, _window, cx| this.run_job(cx, Job::Delete)),
@@ -1667,6 +1897,30 @@ fn version_status(desktop: &Desktop, cx: &mut Context<Desktop>) -> gpui::AnyElem
 
 fn default_settings(desktop: &Desktop, cx: &mut Context<Desktop>) -> impl IntoElement {
     let lang = desktop.lang;
+    let toggles = div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .pt_1()
+        .child(toggle(
+            "settings-unlock",
+            text(lang, "先解除占用", "Unlock first"),
+            desktop.unlock,
+            cx.listener(|this, _event, _window, cx| this.toggle_unlock(cx)),
+        ))
+        .child(toggle(
+            "settings-force",
+            text(lang, "强制结束", "Force quit"),
+            desktop.force,
+            cx.listener(|this, _event, _window, cx| this.toggle_force(cx)),
+        ));
+    #[cfg(windows)]
+    let toggles = toggles.child(toggle(
+        "settings-admin-delete",
+        text(lang, "管理员权限删除", "Administrator deletion"),
+        desktop.admin_delete,
+        cx.listener(|this, _event, _window, cx| this.toggle_admin_delete(cx)),
+    ));
     div()
         .flex()
         .flex_col()
@@ -1678,31 +1932,12 @@ fn default_settings(desktop: &Desktop, cx: &mut Context<Desktop>) -> impl IntoEl
                 .child(text(lang, "默认", "Defaults")),
         )
         .child(config_path_text(desktop, cx))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .pt_1()
-                .child(toggle(
-                    "settings-unlock",
-                    text(lang, "先解除占用", "Unlock first"),
-                    desktop.unlock,
-                    cx.listener(|this, _event, _window, cx| this.toggle_unlock(cx)),
-                ))
-                .child(toggle(
-                    "settings-force",
-                    text(lang, "强制结束", "Force quit"),
-                    desktop.force,
-                    cx.listener(|this, _event, _window, cx| this.toggle_force(cx)),
-                ))
-                .child(toggle(
-                    "settings-pin",
-                    text(lang, "窗口前置", "Keep in front"),
-                    desktop.pinned,
-                    cx.listener(|this, _event, window, cx| this.toggle_pin(window, cx)),
-                )),
-        )
+        .child(toggles.child(toggle(
+            "settings-pin",
+            text(lang, "窗口前置", "Keep in front"),
+            desktop.pinned,
+            cx.listener(|this, _event, window, cx| this.toggle_pin(window, cx)),
+        )))
 }
 
 fn context_menu_section(desktop: &Desktop, cx: &mut Context<Desktop>) -> impl IntoElement {
@@ -1946,11 +2181,8 @@ fn open_main_window(cx: &mut App, initial: Vec<PathBuf>) {
                 platform::prepare_window(window, pinned);
             });
             cx.new(move |cx| {
-                let mut desktop = Desktop::from_config(
-                    config,
-                    config_error,
-                    cx.focus_handle().tab_stop(true),
-                );
+                let mut desktop =
+                    Desktop::from_config(config, config_error, cx.focus_handle().tab_stop(true));
                 if !initial.is_empty() {
                     desktop.add_paths(&initial, cx);
                 }

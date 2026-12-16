@@ -1,6 +1,6 @@
 [package]
 name = "ffrm"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "查看谁占用了本地文件，解除占用，并删除文件"
 license = "MIT"
@@ -24,14 +24,18 @@ raw-window-handle = "0.6"
 ureq = { version = "3.5.1", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
+serde = { version = "1", features = ["derive"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Pipes",
     "Win32_System_RestartManager",
     "Win32_System_Registry",
     "Win32_System_Threading",

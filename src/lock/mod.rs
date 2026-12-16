@@ -5,7 +5,10 @@ use std::path::Path;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{block_reason, delete_path, inspect, is_critical, release};
+pub use windows::{
+    block_reason, delete_checked, delete_path, inspect, is_critical, release, release_checked,
+    WindowsOperationError,
+};
 
 #[cfg(target_os = "macos")]
 mod macos;

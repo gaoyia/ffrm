@@ -9,6 +9,8 @@ use lock::critical_block;
 pub use lock::{
     block_reason, delete_path, display_name, inspect, is_critical, release, Inspection, Locker,
 };
+#[cfg(windows)]
+pub use lock::{delete_checked, release_checked, WindowsOperationError};
 
 fn help_body() -> String {
     format!(

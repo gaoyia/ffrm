@@ -13,6 +13,7 @@ pub struct Config {
     pub lang: Lang,
     pub unlock: bool,
     pub force: bool,
+    pub admin_delete: bool,
     pub pinned: bool,
 }
 
@@ -28,6 +29,7 @@ impl Default for Config {
             lang: Lang::Zh,
             unlock: true,
             force: false,
+            admin_delete: false,
             pinned: false,
         }
     }
@@ -157,7 +159,7 @@ impl Config {
 
     fn encode(&self) -> String {
         format!(
-            "\u{feff}# ffrm {version}\n# lang 为 zh 或 en。unlock、force、pinned 为 true 或 false。\nlang={lang}\nunlock={unlock}\nforce={force}\npinned={pinned}\n",
+            "\u{feff}# ffrm {version}\n# lang 为 zh 或 en。其他配置项为 true 或 false。\n# admin_delete 仅对 Windows 桌面版生效。\nlang={lang}\nunlock={unlock}\nforce={force}\nadmin_delete={admin_delete}\npinned={pinned}\n",
             version = env!("CARGO_PKG_VERSION"),
             lang = match self.lang {
                 Lang::Zh => "zh",
@@ -165,6 +167,7 @@ impl Config {
             },
             unlock = self.unlock,
             force = self.force,
+            admin_delete = self.admin_delete,
             pinned = self.pinned,
         )
     }
@@ -196,6 +199,11 @@ impl Config {
                 "force" => {
                     if let Some(value) = parse_bool(value) {
                         config.force = value;
+                    }
+                }
+                "admin_delete" => {
+                    if let Some(value) = parse_bool(value) {
+                        config.admin_delete = value;
                     }
                 }
                 "pinned" => {
@@ -231,8 +239,17 @@ mod tests {
 
     #[test]
     fn defaults_and_unknown_values() {
-        let config = Config::decode("# comment\nlang=nope\nunlock=maybe\nextra=1\n");
+        let config =
+            Config::decode("# comment\nlang=nope\nunlock=maybe\nadmin_delete=maybe\nextra=1\n");
         assert_eq!(config, Config::default());
+    }
+
+    #[test]
+    fn existing_configuration_defaults_to_non_admin_deletion() {
+        let config = Config::decode("unlock=false\nforce=true\npinned=true\n");
+        assert!(!config.admin_delete);
+        assert!(config.encode().contains("\nadmin_delete=false\n"));
+        assert!(!config.unlock && config.force && config.pinned);
     }
 
     #[test]
@@ -263,6 +280,7 @@ mod tests {
             lang: Lang::En,
             unlock: false,
             force: true,
+            admin_delete: true,
             pinned: true,
         };
         config.save_to(&path).unwrap();

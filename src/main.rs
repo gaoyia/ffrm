@@ -1,4 +1,7 @@
 mod config;
+mod desktop_delete;
+#[cfg(windows)]
+mod elevation;
 mod gui;
 mod mcp;
 mod menu;
@@ -20,6 +23,10 @@ fn launch_window(args: &[std::ffi::OsString]) -> bool {
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    if args.first().and_then(|arg| arg.to_str()) == Some(elevation::WORKER_ARG) {
+        return elevation::worker(&args[1..]);
+    }
     if args.first().and_then(|arg| arg.to_str()) == Some("mcp") {
         if args.len() != 1 {
             ffrm::emit_err("mcp 不接受其他参数");
